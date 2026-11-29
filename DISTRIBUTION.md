@@ -17,7 +17,84 @@ Alternatively, GitHub Actions **Build LidGlow DMG** creates a downloadable artif
 
 **This development DMG is not Apple notarized.** Do not claim it is verified for public distribution.
 
-## Apple-verified distribution: Developer ID and notarization
+## Notarized DMG on your own Mac
+
+The quickest way to get a DMG that opens without Gatekeeper warnings on any Mac. Your credentials stay in your own keychain.
+
+### One-time setup
+
+1. **Developer ID certificate.** In Xcode, open **Settings → Accounts**, select your team, click **Manage Certificates…**, then **+ → Developer ID Application**. Only the team's Account Holder can create one; on an individual membership, that's you. Check it with:
+
+   ```sh
+   security find-identity -v -p codesigning   # should list "Developer ID Application: <Name> (<TEAM_ID>)"
+   ```
+
+2. **Notary credentials.** Create an app-specific password at [account.apple.com](https://account.apple.com) → **Sign-In and Security → App-Specific Passwords**. Then save it in your keychain under the profile name the script uses (it prompts for the password, so the password never appears in your shell history):
+
+   ```sh
+   xcrun notarytool store-credentials lidglow-notary --apple-id "<your Apple ID email>" --team-id "<TEAM_ID>"
+   ```
+
+   Your Team ID is the 10 characters in parentheses in the certificate name, also shown under **Membership details** at developer.apple.com.
+
+### Each release
+
+```sh
+zsh scripts/release.sh            # writes dist/LidGlow-<version>-macOS-arm64.dmg
+```
+
+It checks both credentials before building, then:
+
+- builds the app
+- signs the app and the `LidGlowSignal` helper with Developer ID, hardened runtime and a secure timestamp
+- notarizes and staples the app itself, so a copy dragged out of the DMG opens even offline
+- packages the DMG and signs it
+- submits the DMG to Apple and waits for the result (each submission usually takes a few minutes; the script gives up after 30)
+- staples the ticket and confirms that Gatekeeper accepts it as `Notarized Developer ID`
+
+If Apple rejects the DMG, the script prints Apple's log for that submission. Set `LIDGLOW_SIGN_IDENTITY` if you have more than one Developer ID certificate, or `LIDGLOW_NOTARY_PROFILE` to use a different profile name. Bump `CFBundleShortVersionString`/`CFBundleVersion` in `scripts/build.sh` before shipping a new version, then follow [Shipping an update](#shipping-an-update) to publish it to existing installs.
+
+## Shipping an update
+
+Installed copies of LidGlow check `https://folio-pearl-delta.vercel.app/updates/lidglow.json` (Info.plist key `LGUpdateFeedURL`) and install a newer build only if it is signed with your **update signing key**. This is separate from the Apple Developer ID certificate: Apple's signature gets the app past Gatekeeper, the update key proves a download came from you.
+
+### One-time: create and back up the update key
+
+```sh
+swift scripts/make-update-key.swift
+```
+
+This writes the private key (base64, raw 32 bytes) to `~/Library/Application Support/LidGlow-Release/update-signing-key` (mode 0600, in a 0700 folder), refuses to overwrite an existing key, and prints **only the public key**. The public key lives in `scripts/build.sh` as `LGUpdatePublicKey`; it is already set for the current key.
+
+**Back up the private key now**, to a password manager or an encrypted drive, and never commit, paste or email it. **If it is lost, existing installs can never accept another update**: you would have to ship a new key in a new build that people download and install by hand. Anyone holding the key can push code to every install.
+
+### Each release
+
+1. Bump `CFBundleShortVersionString` and `CFBundleVersion` in `scripts/build.sh`. The build number must increase every release; installs only update to a higher build.
+2. Build the final DMG: `zsh scripts/release.sh` (notarized, stapled), or `scripts/build.sh` plus `scripts/package-dmg.sh` for an ad-hoc development build. The updater runs `codesign --verify --deep --strict` on the app inside, so it must be validly signed either way.
+3. Sign the final DMG. The signature covers its exact bytes, so do this last and never modify the DMG afterwards (stapling or re-signing changes it):
+
+   ```sh
+   swift scripts/sign-update.swift dist/LidGlow-0.2.0-macOS-arm64.dmg 0.2.0 6 \
+     https://folio-pearl-delta.vercel.app/downloads/LidGlow-0.2.0-macOS-arm64.dmg \
+     "First note shown in the update banner" "Second note"
+   ```
+
+   This writes `lidglow.json` (version, build, minimumSystemVersion, url, length, sha256, signature, notes, published) next to the DMG. The URL must be HTTPS, and the DMG at most 200 MB.
+4. Copy both files into the Folio site checkout:
+
+   ```sh
+   zsh scripts/publish-update.sh dist/LidGlow-0.2.0-macOS-arm64.dmg /path/to/Folio
+   ```
+
+   It checks the manifest matches the DMG, copies the DMG to `public/downloads/` and the manifest to `public/updates/lidglow.json`, and prints the git commands to commit and push. It never runs git itself. Review them, push, and wait for the deploy.
+5. Verify: `curl -s https://folio-pearl-delta.vercel.app/updates/lidglow.json` must return the JSON (not the site's HTML page; the app treats HTML as "couldn't check"). Then run **Check for Updates…** from an older install.
+
+For local testing set `LIDGLOW_UPDATE_FEED` (an `https` URL, or `http://localhost…`, which then also allows a loopback `http` DMG URL) when launching the app. Never point it at anything else, and never use it for real installs.
+
+How an install works: LidGlow downloads the DMG, checks length, SHA-256 and signature, attaches it read-only, checks that it holds exactly one `LidGlow.app` with identifier `local.lidglow.mac` and the manifest's build, verifies its code signature, and copies it with `ditto` to `.LidGlow-update-<id>.app` beside the running app. A small script (`Resources/lidglow-install-update.sh`) then waits for LidGlow to quit through **Quit LidGlow** (which hands the logo back to macOS), moves the old app to `~/Library/Application Support/LidGlow/updates/previous.app`, renames the new one into place and reopens it, restoring the old app on any failure. The next launch deletes `previous.app` and leftover staging files.
+
+## Apple-verified distribution in GitHub Actions: Developer ID and notarization
 
 Apple's notarization service requires a **Developer ID Application** certificate, hardened runtime, secure timestamp, and an accepted notarization submission. The release workflow signs the app and bundled native signal helper, creates the DMG, submits it to Apple with `notarytool`, staples the ticket, validates it, and uploads `LidGlow-Notarized-DMG`. It runs **manually on main only**; PR builds do not receive signing secrets.
 

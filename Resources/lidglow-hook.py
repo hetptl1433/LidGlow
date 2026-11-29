@@ -58,7 +58,7 @@ def no_symlinks(path):
     path = Path(path).absolute()
     for item in [*reversed(path.parents), path]:
         if item.is_symlink():
-            raise ValueError("LidGlow will not read or write through a symbolic link.")
+            raise ValueError(f"LidGlow will not read or write through a symbolic link: {item}")
     return path
 
 
@@ -79,7 +79,7 @@ def read_regular(path, limit=MAX_CONFIG):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Expected a regular file.")
         if info.st_nlink != 1:
-            raise ValueError("Hard-linked files are not supported; no settings were changed.")
+            raise ValueError(f"Hard-linked files are not supported; no settings were changed. Path: {path}")
         if info.st_size > limit:
             raise ValueError("File exceeds the supported size limit; no settings were changed.")
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -97,7 +97,7 @@ def atomic_bytes(path, content, mode=0o600, expected=UNSET):
     if path.exists():
         existing = path.lstat()
         if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
-            raise ValueError("Expected a regular destination file without hard links.")
+            raise ValueError(f"Expected a regular destination file without hard links: {path}")
     # O_EXCL creates a private temporary file without loading tempfile's large
     # import tree for every tool event. Randomness comes from the operating system.
     tmp = path.parent / (".lidglow-" + os.urandom(12).hex())
@@ -139,7 +139,7 @@ def event_lock(directory):
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Expected a regular lock file.")
+            raise ValueError(f"Expected a regular lock file: {path}")
         acquire_lock(fd, 0.25)
         yield
     finally:
@@ -297,7 +297,7 @@ def config_lock(path):
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Expected a regular lock file.")
+            raise ValueError(f"Expected a regular lock file: {lock_path}")
         acquire_lock(fd, 0.75)
         yield
     finally:
@@ -383,6 +383,12 @@ def manage(action, agent, native_helper=None):
         config, _ = read_config(path)
         installed, message = installation_status(config, agent)
         return {"ok": True, "installed": installed, "message": message}
+    if action == "uninstall":
+        no_symlinks(path)
+        if not os.path.lexists(path):
+            # Nothing to remove: create no directory, lock, or backup.
+            return {"ok": True, "installed": False,
+                    "message": "LidGlow hooks removed. Other hooks and settings were preserved."}
     with config_lock(path):
         config, raw = read_config(path)
         before = json.dumps(config, sort_keys=True, allow_nan=False)

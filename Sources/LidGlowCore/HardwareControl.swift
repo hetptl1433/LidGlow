@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let hardwareLog = Logger(subsystem: "local.lidglow.mac", category: "hardware")
 
 /// The only CoreBrightness properties the controller may change.
 public enum HardwareProperty: String, Codable {
@@ -81,14 +84,23 @@ public final class HardwareControl {
   private var lastMovementFactor = 0.0
   private var lastMovementTime = 0.0
   private var restorationFailed = false
-  private var recoveryLoadFailed = false
+  /// The record on disk could not be read safely, so control stays disabled for this run.
+  public private(set) var recoveryLoadFailed = false
   private var resumeRequestedDuringRelease = false
   private var ownsHardware = false
+
+  /// How long a wake may take before the logo is ready again. On a lid-open wake macOS posts the
+  /// display wake about 250 ms before it moves the logo from Unpowered (0) to Unblank (2), and the
+  /// keyboard backlight settles around then too; unlock and login can take longer.
+  public static let wakeReadinessWindow = 10.0
 
   public private(set) var isControlling = false
   public private(set) var isSuspended = false
   public private(set) var status = "Ready to connect."
   public private(set) var diagnosticSummary = "No hardware write has been made."
+  /// True when the pending recovery record was found on disk at launch (a crash or forced exit),
+  /// rather than left by a failed release during this run. Only the latter is repaired automatically.
+  public private(set) var recoveryFromEarlierSession = false
   public var onStateChange: (() -> Void)?
   public var hasPendingRecovery: Bool { snapshot != nil && !isControlling && !isSuspended }
   public var nextPollDelay: Double? {
@@ -108,6 +120,7 @@ public final class HardwareControl {
           throw ControlError.operation("Invalid hardware recovery record.")
         }
         snapshot = record
+        recoveryFromEarlierSession = true
         status =
           "A previous session ended before release was verified. Connect or Restore to recover its setting."
       }
@@ -246,12 +259,19 @@ public final class HardwareControl {
       return
     }
     if case .waitingForWake = work { return }
-    attemptResume(now: now, deadline: now + 2)
+    attemptResume(now: now, deadline: now + Self.wakeReadinessWindow)
   }
 
   private func attemptResume(now: Double, deadline: Double) {
-    guard isSuspended, backend.displayAwake else { return }
+    guard isSuspended else { return }
     if case .verifyingRelease = work { return }
+    // Wake notifications can arrive before the built-in display reports awake. Dropping the
+    // request here used to leave LidGlow suspended forever in static modes; keep waiting instead.
+    guard backend.displayAwake else {
+      if case .idle = work { work = .waitingForWake(deadline: deadline) }
+      setStatus("Waiting for the display to wake before resuming logo control.")
+      return
+    }
     // A verified suspension keeps the original snapshot on disk. Remove its
     // in-memory reservation before acquiring the current restored preference.
     guard !restorationFailed else {
@@ -398,9 +418,17 @@ public final class HardwareControl {
       success = backend.write(2, property: .logical) && success
       success = backend.correctKeyboard(logicalState: record.logicalState) && success
     } else {
-      success = backend.write(2, property: .logical) && success
-      success = backend.write(1, property: .logical) && success
-      success = backend.correctKeyboard(logicalState: 1) && success
+      // Lid closed or display asleep. macOS has already moved the logo to Unpowered and
+      // re-asserts its own state on wake (observed: Unpowered -> Unblank), so these writes only
+      // end any hold. With the lid closed the keyboard backlight may refuse correction; that is
+      // not a failed restore, and treating it as one used to strand the logo until a manual Reset.
+      let ended = backend.write(2, property: .logical) && backend.write(1, property: .logical)
+      let keyboard = backend.correctKeyboard(logicalState: 1)
+      if !ended || !keyboard {
+        hardwareLog.notice(
+          "Sleep release best-effort writes: logical \(ended, privacy: .public), keyboard \(keyboard, privacy: .public)"
+        )
+      }
     }
     success = backend.write(Double(record.mode), property: .mode) && success
     success = backend.write(0, property: .duration) && success
@@ -461,6 +489,7 @@ public final class HardwareControl {
     do {
       try recoveryStore?.clear()
       snapshot = nil
+      recoveryFromEarlierSession = false
       releaseOwnershipIfSafe()
       setStatus(
         isSuspended
@@ -468,7 +497,7 @@ public final class HardwareControl {
           : "Released — the previous system setting is restored.")
       if isSuspended, resumeRequestedDuringRelease {
         resumeRequestedDuringRelease = false
-        attemptResume(now: now, deadline: now + 2)
+        attemptResume(now: now, deadline: now + Self.wakeReadinessWindow)
       }
     } catch {
       restorationFailed = true
@@ -499,6 +528,9 @@ public final class HardwareControl {
     ownsHardware = false
   }
   private func setStatus(_ value: String) {
+    // Status text is app-generated (no user content); logging it makes field reports diagnosable:
+    // log show --predicate 'subsystem == "local.lidglow.mac"'
+    if value != status { hardwareLog.notice("\(value, privacy: .public)") }
     status = value
     notify()
   }

@@ -106,8 +106,40 @@ public final class HardwareRecoveryFile: HardwareRecoveryStore {
       info.st_uid == getuid()
     else { throw FileError.unsafe("parent is not an owned directory") }
     _ = try load()  // Reject links, nonregular files, wrong owners and oversized data.
-    try JSONEncoder().encode(record).write(to: url, options: .atomic)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    try writeOwnerOnly(try JSONEncoder().encode(record))
+  }
+
+  /// Creates the record 0600 from the first byte and renames it into place. A crash can never leave
+  /// a group-readable or half-written record that load() would refuse at the next launch.
+  private func writeOwnerOnly(_ data: Data) throws {
+    let folder = (url.path as NSString).deletingLastPathComponent
+    let temporary = (folder as NSString).appendingPathComponent(
+      ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+      throw FileError.unsafe("cannot create a private temporary file (error \(errno))")
+    }
+    var failure: Int32 = 0
+    data.withUnsafeBytes { buffer in
+      guard let base = buffer.baseAddress else { return }
+      var offset = 0
+      while offset < buffer.count {
+        let written = write(fd, base + offset, buffer.count - offset)
+        if written < 0 {
+          if errno == EINTR { continue }
+          failure = errno
+          return
+        }
+        offset += written
+      }
+    }
+    if failure == 0, fsync(fd) != 0 { failure = errno }
+    close(fd)
+    if failure == 0, rename(temporary, url.path) != 0 { failure = errno }
+    guard failure == 0 else {
+      unlink(temporary)
+      throw FileError.unsafe("could not write the recovery record (error \(failure))")
+    }
   }
   public func clear() throws {
     guard ownershipFD != nil else {

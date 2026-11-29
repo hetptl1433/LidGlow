@@ -12,14 +12,23 @@ import ObjectiveC
 final class LogoHardware {
   private var controller: HardwareControl?
   private var polling: Task<Void, Never>?
-  private let baseStatus: String
+  private var baseStatus = "Checking logo hardware…"
+  private let previewOnly: Bool
+  private let recoveryURL: URL?
   private(set) var isAvailable = false
+  /// This Mac has the logo LED, even if macOS has not exposed its controls yet.
+  let logoPresent: Bool
   var isControlling: Bool { controller?.isControlling ?? false }
   var isSuspended: Bool { controller?.isSuspended ?? false }
   var hasPendingRecovery: Bool { controller?.hasPendingRecovery ?? false }
+  var recoveryFromEarlierSession: Bool { controller?.recoveryFromEarlierSession ?? false }
   var isRestoring: Bool { !isControlling && controller?.nextPollDelay != nil }
   var status: String {
     guard let controller, controller.status != "Ready to connect." else { return baseStatus }
+    if controller.recoveryLoadFailed, let path = recoveryURL?.path {
+      return "LidGlow's saved lighting record is damaged, so it will not change the logo. "
+        + "Quit LidGlow, delete \(path), restart your Mac, then open LidGlow."
+    }
     return controller.status
   }
   /// Cached; reading diagnostics performs no XPC or filesystem I/O.
@@ -27,11 +36,19 @@ final class LogoHardware {
   var onStateChange: (() -> Void)?
 
   init(previewOnly: Bool = false, recoveryURL: URL? = nil) {
+    self.previewOnly = previewOnly
+    self.recoveryURL = recoveryURL
+    logoPresent = !previewOnly && Self.hasLogoPWM
     if previewOnly {
       baseStatus = "Preview only — hardware control is disabled."
       return
     }
-    guard Self.hasLogoPWM else {
+    probe()
+  }
+  /// Read-only. Repeated by every connect attempt while unavailable, so a logo that was not ready
+  /// at launch (lid closed on an external display, display asleep, daemon starting) is found later.
+  private func probe() {
+    guard logoPresent else {
       baseStatus = "No compatible illuminated logo was detected. Preview is available."
       return
     }
@@ -44,7 +61,7 @@ final class LogoHardware {
       let factor = bridge.readFactor(), factor.isFinite, (0...1).contains(factor)
     else {
       baseStatus =
-        "Logo hardware is present, but macOS did not expose all controls needed for safe brightness changes."
+        "Logo hardware is present, but macOS did not expose all controls needed for safe brightness changes. Open the lid; LidGlow checks again."
       return
     }
     baseStatus = "Compatible logo detected. Connect to control its white light."
@@ -57,6 +74,7 @@ final class LogoHardware {
     }
   }
   func connect() throws {
+    if controller == nil && logoPresent { probe() }
     guard let controller else { throw HardwareControl.ControlError.unavailable(status) }
     defer {
       scheduleIfNeeded()

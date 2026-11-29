@@ -14,6 +14,16 @@ The exact commands are in [README.md](README.md#check-the-source). No check uses
 
 [GitHub CI passed](https://github.com/hetptl1433/LidGlow/actions/runs/42874533127) for source commit `629a71eb1ed7544c8ab539d2d6cd9e3bca792ac9` on a clean hosted macOS 26.7.2 ARM64 runner with Swift 6.3.3 and Python 3.9.6. All 103 cases, native app packaging, property-list/signature verification, and the unchanged-source check succeeded. The first run exposed a cold Python launch exceeding a functional test's two-second budget; functional fixtures now use the production ten-second budget while dedicated short timeout/termination checks retain their explicit limits.
 
+### 0.2.0 updates and feedback (28 November 2026)
+
+Core runner 76 cases (53,075 assertions), production app model 20 cases (195 assertions) and Python 38 cases pass, with zero compiler warnings in debug and release. New headless cases cover manifest parsing (valid, HTML body, missing fields, http, absurd length), build/skip/minimum-OS decisions, length/checksum/signature/wrong-key rejection, staging with a fake disk image and a real `hdiutil` DMG containing an ad-hoc signed app, the installer script's swap, rollback and timeout against temp folders, detached launch and next-launch cleanup, session settings (no cookies, cache or extra headers), model wiring (no checks in preview/headless runs, manual and automatic results, Later/Skip persistence, install hand-off and quit hook, failures, read-only folder fallback), and feedback URL contents. No test makes a network request. The release tooling was exercised with a throwaway key. Not verified: an install from a live feed and the update/feedback UI on screen.
+
+### 0.1.2 pre-release pass (24 November 2026)
+
+Core runner 62 cases (52,894 assertions), production app model 14 cases (122 assertions) and Python 38 cases all pass, with zero compiler warnings in debug and release builds. New regressions cover a lid-open resume that arrives before the logo is ready, a five-second Unpowered wake and a lid-closed keyboard refusal (each failed on the 0.1.1 logic), and Off/Steady scheduling no animation frames, with the preview resting dark while Off.
+
+The packaged build (0.1.2, build 5) was checked end to end with isolated data and fake settings homes: Info.plist keys, deep strict signature, arm64 binaries and bundled resources; DMG contents and checksum; a `--preview` launch that wrote nothing to the real data folder and exited cleanly 0.13 s after SIGTERM; the native signal helper writing only source, a 24-hex hash, state and timestamp (and exiting 0 within 0.01 s on 2 MB of garbage stdin); and install, status and removal of Claude hooks restoring the original settings exactly, with removal creating no `~/.codex`. Two independent reviews of error handling preceded this pass, and their confirmed findings were fixed. Not yet verified on physical hardware: the lid close/reopen fix, the late logo re-probe and signal-driven quit.
+
 Meaningful failure cases include:
 
 - Loading the saved `HELLO` Morse value and repeatedly assigning equal text and rule values. This reproduces the startup stack overflow caused by unconditional self-assignment in `@Published` observers. Normalization now assigns only when the value changes.

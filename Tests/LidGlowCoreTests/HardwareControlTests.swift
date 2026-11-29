@@ -24,6 +24,12 @@ enum HardwareControlChecks {
     Check.run("Repeated sleep/wake preserves original disabled mode", testRepeatedSleepWake)
     Check.run("Wake readiness retries without losing ownership intent", testWakeReadiness)
     Check.run(
+      "A wake reported before the display is ready keeps waiting, then resumes",
+      testWakeBeforeDisplayReady)
+    Check.run("A slow wake within the readiness window still resumes control", testSlowWake)
+    Check.run(
+      "Lid-closed keyboard refusal does not strand a recovery record", testLidClosedKeyboardRefusal)
+    Check.run(
       "Wake during release verification resumes without an animation timer", testWakeDuringRelease)
     Check.run(
       "Release verifies factor, detects a stuck hold and permits retry", testReleaseVerification)
@@ -146,6 +152,7 @@ enum HardwareControlChecks {
     drive(c, b)
     Check.isTrue(!c.isControlling)
     Check.isTrue(c.hasPendingRecovery)
+    Check.isTrue(!c.recoveryFromEarlierSession, "An in-run failure may be repaired automatically.")
     Check.isTrue(recovery.record != nil)
     Check.equal(c.nextPollDelay, nil)
     b.rejectKeyboard = false
@@ -266,11 +273,93 @@ enum HardwareControlChecks {
     unavailable.awake = true
     unavailable.reportedLogical = 1
     blocked.resume(now: 0)
-    drive(blocked, unavailable)
+    drive(blocked, unavailable, limit: HardwareControl.wakeReadinessWindow + 2)
     Check.isTrue(!blocked.isSuspended && !blocked.isControlling)
     let count = unavailable.calls
     blocked.advance(now: 100)
     Check.equal(unavailable.calls, count, "Wake retry must stop after its deadline.")
+  }
+
+  /// Real lid-open order (logged on a Mac17,13): the display-wake notice arrives ~250 ms before
+  /// CoreBrightness moves the logo from Unpowered (0) to Unblank (2). The old code dropped a resume
+  /// requested while the display still reported asleep, leaving LidGlow off until toggled.
+  private static func testWakeBeforeDisplayReady() throws {
+    let b = FakeHardwareBackend()
+    let recovery = FakeHardwareRecovery()
+    let c = HardwareControl(backend: b, recoveryStore: recovery)
+    try c.connect(now: 0)
+    c.requestBrightness(0.5, now: 0)
+    drive(c, b)
+    b.awake = false
+    b.systemSetsLogical(0)
+    c.suspend(now: b.time)
+    Check.isTrue(c.isSuspended && !c.isControlling)
+    b.systemSetsLogical(0)
+    b.time += 5
+    c.resume(now: b.time)
+    Check.isTrue(c.isSuspended && c.nextPollDelay != nil, "Resume was dropped: \(c.status)")
+    b.time += 0.2
+    c.advance(now: b.time)
+    b.awake = true
+    b.time += 0.2
+    c.advance(now: b.time)
+    Check.isTrue(c.isSuspended && !c.isControlling, "Must not connect while the logo is Unpowered")
+    b.systemSetsLogical(2)
+    drive(c, b)
+    Check.isTrue(c.isControlling && !c.isSuspended, c.status)
+    Check.isTrue(recovery.record != nil)
+    c.requestBrightness(0.5, now: b.time)
+    drive(c, b)
+    Check.isTrue(abs(b.currentFactor - 0.5) < 0.07, "factor \(b.currentFactor)")
+    c.restore(now: b.time)
+    drive(c, b)
+    Check.equal(recovery.record, nil)
+  }
+
+  private static func testSlowWake() throws {
+    let b = FakeHardwareBackend()
+    let c = HardwareControl(backend: b)
+    try c.connect(now: 0)
+    b.awake = false
+    c.suspend(now: 0)
+    b.awake = true
+    b.systemSetsLogical(0)
+    b.time = 1
+    c.resume(now: b.time)
+    // Unpowered for 5 s: past the old 2 s window, inside the new one.
+    while let delay = c.nextPollDelay, b.time < 6 {
+      b.time += delay
+      c.advance(now: b.time)
+    }
+    Check.isTrue(c.isSuspended && c.nextPollDelay != nil, "Gave up too early: \(c.status)")
+    b.systemSetsLogical(2)
+    drive(c, b)
+    Check.isTrue(c.isControlling, c.status)
+  }
+
+  private static func testLidClosedKeyboardRefusal() throws {
+    let b = FakeHardwareBackend()
+    let recovery = FakeHardwareRecovery()
+    let c = HardwareControl(backend: b, recoveryStore: recovery)
+    try c.connect(now: 0)
+    c.requestBrightness(0.3, now: 0)
+    drive(c, b)
+    b.awake = false
+    b.rejectKeyboard = true
+    c.suspend(now: b.time)
+    Check.isTrue(c.isSuspended && !c.hasPendingRecovery, c.status)
+    Check.equal(recovery.record, nil)
+    Check.equal(b.duration, 0)
+    Check.equal(b.mode, 2)
+    Check.equal(b.lightLogical, 1, "The hold must still end while the lid is closed.")
+    b.rejectKeyboard = false
+    b.awake = true
+    b.systemSetsLogical(2)
+    c.resume(now: b.time)
+    drive(c, b)
+    Check.isTrue(c.isControlling && !c.isSuspended, c.status)
+    c.restore(now: b.time)
+    drive(c, b)
   }
 
   private static func testReleaseVerification() throws {
@@ -327,10 +416,12 @@ enum HardwareControlChecks {
     let relaunched = HardwareControl(backend: b, recoveryStore: recovery)
     Check.equal(b.writes.count, writes, "Launch must never silently control the LED.")
     Check.isTrue(relaunched.hasPendingRecovery)
+    Check.isTrue(relaunched.recoveryFromEarlierSession, "A launch record must wait for Reset.")
     relaunched.restore(now: b.time)
     drive(relaunched, b)
     Check.equal(b.mode, 0)
     Check.equal(recovery.record, nil)
+    Check.isTrue(!relaunched.recoveryFromEarlierSession)
     let bad = FakeHardwareRecovery()
     bad.rejectLoad = true
     let blocked = HardwareControl(backend: b, recoveryStore: bad)
@@ -620,17 +711,22 @@ private final class FakeHardwareBackend: HardwareControlBackend {
     switch property {
     case .mode: mode = Int(value)
     case .duration: duration = value
-    case .logical:
-      reportedLogical = Int(value)
-      if lightLogical != Int(value) {
-        from = currentFactor
-        target = value == 2 ? 1 : 0
-        started = time
-        activeDuration = duration > 0 ? duration : 0.3
-        lightLogical = Int(value)
-      }
+    case .logical: applyLogical(Int(value))
     }
     return true
+  }
+  /// macOS itself changing the display state: Unpowered (0) on lid close, Unblank (2) on wake.
+  /// Not a LidGlow write, so it is not recorded in `writes` or `calls`.
+  func systemSetsLogical(_ value: Int) { applyLogical(value) }
+  private func applyLogical(_ value: Int) {
+    reportedLogical = value
+    if lightLogical != value {
+      from = currentFactor
+      target = value == 2 ? 1 : 0
+      started = time
+      activeDuration = duration > 0 ? duration : 0.3
+      lightLogical = value
+    }
   }
   func correctKeyboard(logicalState: Int) -> Bool {
     calls += 1

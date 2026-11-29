@@ -240,6 +240,29 @@ class HookTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original.read_bytes())
         self.assertEqual(path.stat().st_ino, original.stat().st_ino)
 
+    def test_uninstall_without_config_creates_nothing(self):
+        for agent in ("codex", "claude"):
+            result = self.manage("uninstall", agent)
+            self.assertEqual(result, {"ok": True, "installed": False,
+                                      "message": "LidGlow hooks removed. Other hooks and settings were preserved."})
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_symlink_and_hardlink_errors_name_the_path(self):
+        outside = self.home / "outside.json"
+        outside.write_text('{"keep":true}')
+        path = self.settings()
+        path.parent.mkdir()
+        path.symlink_to(outside)
+        for command in ("install", "uninstall", "status"):
+            message = self.manage(command, code=1)["message"]
+            self.assertIn("symbolic link", message)
+            self.assertIn(str(path), message)
+        path.unlink()
+        os.link(outside, path)
+        message = self.manage("install", code=1)["message"]
+        self.assertIn("Hard-linked", message)
+        self.assertIn(str(path), message)
+
     def test_detects_external_settings_edit_during_backup(self):
         spec = importlib.util.spec_from_file_location("lidglow_hook_test", HELPER)
         module = importlib.util.module_from_spec(spec)

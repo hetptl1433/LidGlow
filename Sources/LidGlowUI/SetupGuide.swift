@@ -32,7 +32,7 @@ struct LightingWelcomeView: View {
       }
       Text(
         model.hardwareAvailable
-          ? "Quitting restores Mac lighting. Change settings any time."
+          ? "LidGlow keeps running in the menu bar. Quit it there to restore Mac lighting."
           : "Your logo is not available right now. You can still try every mode onscreen."
       )
       .font(.system(size: 10))

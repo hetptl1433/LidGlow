@@ -1,6 +1,6 @@
 # Agent activity bridge
 
-LidGlow uses lifecycle hooks from Claude Code and Codex. It receives only the agent source, a hashed session identity, a status, and the event time. It does not save prompts, code, tool arguments, project paths, transcripts, or raw session identifiers. Nothing is sent over the network. Local hook invocations finish silently and exit successfully if their input is malformed or the status file cannot be written.
+LidGlow uses lifecycle hooks from Claude Code and Codex. It receives only the agent source, a hashed session identity, a status, and the event time. It does not save prompts, code, tool arguments, project paths, transcripts, or raw session identifiers. Agent signals are never sent over the network; they stay on your Mac. (LidGlow's only network request is the optional, personal-data-free update check described in the README.) Local hook invocations finish silently and exit successfully if their input is malformed or the status file cannot be written.
 
 ## Connect an agent
 

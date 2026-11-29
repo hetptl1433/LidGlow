@@ -10,6 +10,40 @@ enum RuntimeChecks {
     Check.run("Focus completes once after sleep and clamps invalid lengths", testFocusEdgeCases)
     Check.run("Pattern parser tolerates deterministic malformed input fuzzing", testPatternFuzz)
     Check.run("Input storage stays bounded even for a giant Unicode grapheme", testInputStorage)
+    Check.run("Reconnect keeps the user's On choice and stays bounded", testReconnect)
+  }
+  private static func testReconnect() {
+    func action(
+      wanted: Bool = true, available: Bool = true, controlling: Bool = false,
+      suspended: Bool = false, busy: Bool = false, pending: Bool = false, earlier: Bool = false
+    ) -> RuntimePolicy.ReconnectAction {
+      RuntimePolicy.reconnectAction(
+        wanted: wanted, hardwareAvailable: available, controlling: controlling,
+        systemSuspended: suspended, hardwareBusy: busy, pendingRecovery: pending,
+        recoveryFromEarlierSession: earlier)
+    }
+    Check.equal(action(), .connect)
+    Check.equal(action(pending: true), .restoreFirst)
+    Check.equal(action(pending: true, earlier: true), .none, "A launch record waits for Reset.")
+    for blocked in [
+      action(wanted: false), action(available: false), action(controlling: true),
+      action(suspended: true), action(busy: true),
+    ] {
+      Check.equal(blocked, .none)
+    }
+    var schedule = ReconnectSchedule()
+    var total = 0.0
+    var count = 0
+    while let delay = schedule.next() {
+      total += delay
+      count += 1
+    }
+    Check.isTrue(schedule.isExhausted)
+    Check.equal(schedule.next(), nil)
+    Check.equal(count, ReconnectSchedule.delays.count)
+    Check.isTrue(total > 30 && total < 90, "Retries cover about a minute, then stop: \(total)")
+    schedule.restart()
+    Check.equal(schedule.next(), 0.5)
   }
   private static func interval(
     _ mode: LightMode, enabled: Bool = true, connected: Bool = false, visible: Bool = true,

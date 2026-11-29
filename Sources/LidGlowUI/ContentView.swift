@@ -25,6 +25,7 @@ struct ContentView: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
           header
+          UpdateBanner(model: model)
           connectionBanner
           previewAndControls
           modeContent
@@ -98,6 +99,13 @@ struct ContentView: View {
         .foregroundStyle(Color.lidMuted.opacity(0.75))
         .padding(.horizontal, 12)
         .padding(.top, 16)
+      }
+      .buttonStyle(.plain)
+      Button { openWindow(id: "feedback") } label: {
+        Text("Send Feedback…").font(.system(size: 10))
+          .foregroundStyle(Color.lidMuted.opacity(0.75))
+          .padding(.horizontal, 12)
+          .padding(.top, 10)
       }
       .buttonStyle(.plain)
     }
@@ -175,6 +183,7 @@ struct ContentView: View {
   private var lightingStateText: String {
     if model.isRestoringHardware { return "Restoring…" }
     if model.needsLightingReset { return "Reset needed" }
+    if model.lightingInterrupted { return model.reconnecting ? "Reconnecting…" : "Not connected" }
     if usingMacLighting { return "Mac lighting" }
     if !model.isControlling { return "Preview mode" }
     return model.enabled ? "Light is on" : "Light is off"
@@ -195,7 +204,7 @@ struct ContentView: View {
           .font(.system(size: 10))
           .foregroundStyle(Color.lidMuted)
           .fixedSize(horizontal: false, vertical: true)
-        Text("Quitting restores Mac lighting.")
+        Text("Keeps running in the menu bar when closed. Quit it there to restore Mac lighting.")
           .font(.system(size: 9))
           .foregroundStyle(Color.lidMuted.opacity(0.8))
       }
@@ -207,6 +216,9 @@ struct ContentView: View {
         )
         .buttonStyle(QuietButtonStyle())
         .disabled(model.isRestoringHardware)
+      } else if model.lightingInterrupted && !model.reconnecting {
+        Button("Try again", action: model.retryLighting)
+          .buttonStyle(QuietButtonStyle())
       }
       Menu {
         Button("Use Mac’s automatic lighting", action: model.useSystemLighting)
@@ -229,6 +241,9 @@ struct ContentView: View {
   private var lightingTitle: String {
     if model.isRestoringHardware { return "Resetting your lighting…" }
     if model.needsLightingReset { return "Your lighting needs a reset" }
+    if model.lightingInterrupted {
+      return model.reconnecting ? "Reconnecting to your logo…" : "LidGlow couldn't take over your logo"
+    }
     if !model.hardwareAvailable { return "Explore your light onscreen" }
     if usingMacLighting { return "Mac is managing your logo" }
     return model.enabled ? "Your logo is on" : "Your logo is off"
@@ -236,6 +251,11 @@ struct ContentView: View {
 
   private var lightingMessage: String {
     if model.needsLightingReset { return model.hardwareStatus }
+    if model.lightingInterrupted {
+      return model.reconnecting
+        ? "Your effect resumes as soon as macOS is ready, usually a moment after waking. Mac lighting shows meanwhile."
+        : "\(model.hardwareStatus) Mac lighting is active until you try again."
+    }
     if let notice = model.lightingNotice { return notice }
     if !model.hardwareAvailable {
       return "Try every mode in the preview. Your logo is not available right now."
@@ -249,7 +269,7 @@ struct ContentView: View {
   private var previewAndControls: some View {
     HStack(alignment: .top, spacing: 16) {
       OutputPreviewPanel(
-        preview: model.preview, connected: model.isControlling, enabled: model.enabled,
+        preview: model.preview, connected: model.isControlling, enabled: model.isProducingLight,
         caption: outputCaption
       )
       .frame(maxWidth: .infinity)
@@ -286,6 +306,7 @@ struct ContentView: View {
 
   private var outputCaption: String {
     let prefix = model.isControlling ? "" : "Preview · "
+    guard model.isLidGlowEnabled else { return "LidGlow is off" }
     guard model.enabled else { return prefix + "Light is off" }
     if model.mode == .agents { return prefix + model.agentCaption }
     if model.mode == .focus {
@@ -887,6 +908,7 @@ struct ContentView: View {
         Button("Open Login Items", action: model.openLoginItemSettings).buttonStyle(.link)
       }
     }
+    UpdatePreferences(model: model)
     }
     .foregroundStyle(Color.lidMuted)
     .padding(.horizontal, 2)
@@ -932,8 +954,6 @@ private struct OutputPreviewPanel: View {
           Text(connected ? "LIVE OUTPUT" : "LIGHT PREVIEW")
             .font(.system(size: 9, weight: .semibold)).tracking(1.3)
           Spacer()
-          Text("\(Int((preview.level * 100).rounded()))%")
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
         }.foregroundStyle(Color.lidMuted)
         LidPreview(level: preview.level).frame(height: 178).accessibilityHidden(true)
         HStack(spacing: 5) {
@@ -1136,12 +1156,14 @@ private struct AmberButtonStyle: ButtonStyle {
 
 struct MenuBarView: View {
   @ObservedObject var model: AppModel
+  let quit: () -> Void
   @Environment(\.openWindow) private var openWindow
   @ViewState(initialValue: Optional<IntegrationGuideSelection>.none) private var setupGuide:
     IntegrationGuideSelection?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
+      UpdateBanner(model: model, compact: true)
       HStack {
         Image(systemName: "sun.max.fill")
           .foregroundStyle(Color.lidAmber)
@@ -1195,6 +1217,9 @@ struct MenuBarView: View {
           )
           .buttonStyle(QuietButtonStyle())
           .disabled(model.isRestoringHardware)
+        } else if model.lightingInterrupted && !model.reconnecting {
+          Button("Try again", action: model.retryLighting)
+            .buttonStyle(QuietButtonStyle())
         }
         Spacer()
         Menu {
@@ -1203,6 +1228,11 @@ struct MenuBarView: View {
           Button("Set up Claude Code…") { setupGuide = IntegrationGuideSelection(source: "claude") }
           Button("Set up Codex…") { setupGuide = IntegrationGuideSelection(source: "codex") }
           Button("More help", action: model.openHooksHelp)
+          Divider()
+          Button("Check for Updates…") { model.checkForUpdates() }
+            .disabled(!model.canCheckForUpdates || model.isCheckingForUpdates
+              || model.updateStatus.isWorking)
+          Button("Send Feedback…") { openWindow(id: "feedback") }
         } label: {
           Image(systemName: "questionmark.circle").foregroundStyle(Color.lidMuted)
         }
@@ -1210,6 +1240,10 @@ struct MenuBarView: View {
         .fixedSize()
         .disabled(model.isRestoringHardware)
         .accessibilityLabel("Lighting options and setup guides")
+      }
+      if let message = model.updateMessage {
+        Text(message).font(.system(size: 10)).foregroundStyle(Color.lidMuted)
+          .fixedSize(horizontal: false, vertical: true)
       }
       Divider()
       HStack {
@@ -1219,8 +1253,9 @@ struct MenuBarView: View {
         }
         .buttonStyle(.plain)
         Spacer()
+        Button("Feedback") { openWindow(id: "feedback") }.buttonStyle(.plain)
         Button("About") { openWindow(id: "about") }.buttonStyle(.plain)
-        Button("Quit") { NSApplication.shared.terminate(nil) }
+        Button("Quit LidGlow", action: quit)
           .buttonStyle(.plain)
           .foregroundStyle(Color.lidMuted)
       }
@@ -1243,7 +1278,11 @@ struct MenuBarView: View {
   private var statusText: String {
     if model.isRestoringHardware { return "Restoring Mac lighting…" }
     if model.needsLightingReset { return "Lighting needs a reset" }
+    if model.lightingInterrupted {
+      return model.reconnecting ? "Reconnecting to your logo…" : "Not connected — Try again"
+    }
     if usingMacLighting { return "Mac is managing your logo" }
+    if !model.isLidGlowEnabled { return "LidGlow is off" }
     if !model.isControlling { return "Preview mode" }
     if !model.enabled { return "Light is off" }
     if model.mode == .agents { return model.aggregateAgentState.title }

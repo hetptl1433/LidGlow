@@ -121,6 +121,7 @@ enum LidGlowChecks {
     DirectoryObserverChecks.runAll()
     AgentRulesChecks.runAll()
     AgentActivityChecks.runAll()
+    UpdateChecks.runAll()
     Check.finish()
   }
 }

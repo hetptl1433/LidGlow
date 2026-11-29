@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct AboutView: View {
+  @ObservedObject var model: AppModel
+
   var body: some View {
     VStack(spacing: 18) {
       Image(systemName: "sun.max.fill")
@@ -19,8 +21,21 @@ struct AboutView: View {
           .tracking(1)
           .foregroundStyle(Color.lidAmber.opacity(0.9))
       }
-      Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1") · MIT License")
+      Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev") · MIT License")
         .font(.system(size: 10)).foregroundStyle(Color.lidMuted)
+      VStack(spacing: 6) {
+        Button(model.isCheckingForUpdates ? "Checking…" : "Check for Updates…") {
+          model.checkForUpdates()
+        }
+        .buttonStyle(.link)
+        .font(.system(size: 11))
+        .disabled(!model.canCheckForUpdates || model.isCheckingForUpdates || model.updateStatus.isWorking)
+        if let message = model.updateMessage {
+          Text(message).font(.system(size: 10)).foregroundStyle(Color.lidMuted)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
       Link("View on GitHub", destination: URL(string: "https://github.com/hetptl1433/LidGlow")!)
         .font(.system(size: 12))
       Text("© 2026 Het Patel")

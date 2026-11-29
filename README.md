@@ -29,9 +29,11 @@ open dist/LidGlow.app
 
 The build script creates an ad-hoc signed development app, including its native signal helper and license notices. It does not notarize a public release. Use a toolchain with the macOS 15+ SDK; actual hardware access requires a compatible PROLED Mac and supported private interfaces. See [QA.md](QA.md) for the specific tested environment and remaining checks.
 
-The top **LidGlow** switch is the main control: **On** plays your chosen effect; **Off** returns to Mac automatic lighting. It starts On without a setup sheet. Breathing starts at **1.5×** speed, and the Everyday preset uses the same speed. An old default breathing speed of 1× migrates once to 1.5×; customized speeds are retained. Close the window to keep the menu bar app running; click its icon to reopen it. Normal Quit restores Mac lighting and verifies the result with a bounded grace period. Command-Shift-L toggles LidGlow.
+The top **LidGlow** switch is the main control: **On** plays your chosen effect; **Off** returns to Mac automatic lighting. It starts On without a setup sheet. Breathing starts at **1.5×** speed, and the Everyday preset uses the same speed. An old default breathing speed of 1× migrates once to 1.5×; customized speeds are retained. LidGlow keeps running in the menu bar when you close its window or press Command-Q (or quit it from the Dock); it leaves the Dock until a window is open again, and clicking its menu bar icon reopens it. **Quit LidGlow** in the menu bar popover (or Option-Command-Q) exits for real, restores Mac lighting and verifies the result with a bounded grace period; logging out, restarting or shutting down does the same. Command-Shift-L toggles LidGlow.
 
 Version 0.1.1 adopts the simpler switch with an initial On setting. Later explicit Off choices are remembered. A pending recovery record blocks automatic acquisition and offers **Reset lighting** instead. Preview mode never controls hardware.
+
+Version 0.1.2 fixes LidGlow sometimes staying off after you close and reopen the lid. macOS reports the display wake slightly before the logo is ready, and LidGlow used to give up in that moment. It now waits for the logo and, if anything interrupts control, reconnects on its own while the switch is On. The window shows **Reconnecting…** meanwhile, and **Try again** if the logo stays unavailable. While the lid is closed, macOS powers the logo off, so no effect can show until you open it. A recovery record left during the same run is repaired automatically; one found at launch after a crash still waits for **Reset lighting**. If the logo was not ready when LidGlow started (for example, the lid was closed on an external display), LidGlow finds it when you open the lid. Turning LidGlow **Off** stops every animation, including the menu bar preview, which rests dark while macOS manages the logo. Quitting from Terminal (`kill`, `killall`, Control-C) hands the logo back like **Quit LidGlow**; Force Quit cannot, so the next launch offers **Reset lighting**. Lighting and sleep/wake decisions are logged: `/usr/bin/log show --last 1h --predicate 'subsystem == "local.lidglow.mac"'` (the full path matters in zsh, which has its own `log` command).
 
 **Start at login** is enabled on the first normal launch using Apple's Service Management API. Turn it off in the footer or macOS Login Items. macOS can require approval; the app shows that requirement and a link to Login Items. Subsequent launches respect system-level opt-outs. No login item is registered by preview mode or automated tests. **About LidGlow**, available in the sidebar footer and app menu, credits **Het Patel**.
 
@@ -45,7 +47,7 @@ Choose **Agent signal → Set up** for Claude Code or Codex. A small three-step 
 
 Python 3 from Xcode Command Line Tools is used only for setup/status management. The app checks that a developer installation exists before invoking its Python shim, avoiding an unsolicited installation prompt on a fresh Mac. The native event writer and lighting run independently of Python.
 
-Only source, a hashed session ID, state, and timestamp are stored locally. Prompts, code, tool arguments, paths, transcripts, and raw session IDs are not retained. No API key, server, telemetry, or network connection is required. After 30 minutes without an event, an active session becomes **No recent signal**; it is not reported as finished. Snapshots expire after 24 hours. [Full hook documentation](Resources/HOOKS.md)
+Only source, a hashed session ID, state, and timestamp are stored locally. Prompts, code, tool arguments, paths, transcripts, and raw session IDs are not retained. No API key, server, or telemetry is required, and agent signals stay entirely on your Mac. After 30 minutes without an event, an active session becomes **No recent signal**; it is not reported as finished. Snapshots expire after 24 hours. [Full hook documentation](Resources/HOOKS.md)
 
 ## Customize and automate
 
@@ -69,6 +71,14 @@ lidglow://on
 ```
 
 Mode names: `steady`, `breathe`, `pulse`, `heartbeat`, `agents`, `focus`, `battery`, `morse`, `custom`.
+
+## Privacy, updates and feedback
+
+Agent signals never leave your Mac. LidGlow makes exactly one kind of network request: an optional update check, an HTTPS request for a small JSON file at `https://folio-pearl-delta.vercel.app/updates/lidglow.json`. It sends no personal or agent data (only a `LidGlow/<version>` User-Agent), uses no cookies or cache, and runs about 30 seconds after launch and then daily. Turn it off with **Check for updates automatically** in the main window; **Check for Updates…** still works on demand.
+
+A newer version is offered in a banner with **Install and Relaunch**, **Later** and **Skip This Version**. LidGlow only installs an update whose download matches the published size and SHA-256, carries a valid Ed25519 signature from the update key embedded in the app, contains `LidGlow.app` with the same bundle identifier and build, and passes `codesign --verify`. The old app is kept in the data folder until the next launch and restored automatically if the swap fails. If LidGlow's folder is not writable, it opens the download page instead.
+
+**Send Feedback…** (Help menu, window footer and menu bar) opens your browser with a draft GitHub issue or the contact page. The draft contains only the LidGlow version and build, macOS version, and Mac model identifier. Nothing is sent by LidGlow; you review and submit it yourself.
 
 ## Designed for background use
 
@@ -99,7 +109,7 @@ swift build -c release --product LidGlowSignal -debug-info-format none --scratch
 LIDGLOW_SIGNAL_BINARY="$PWD/.build/release/LidGlowSignal" /usr/bin/python3 -m unittest discover -s Tests -p 'test_hooks.py' -v
 ```
 
-The check runners work without XCTest or full Xcode. `LidGlowAppChecks` runs the actual production model with in-memory preferences, disabled hardware, and no runtime services; run it in the default debug configuration. Tests cover synthetic events, fake hardware, real filesystem notifications, saved-settings startup, and temporary fake homes. CI never enables physical hardware. Use `--preview` for hardware-disabled app inspection; `LIDGLOW_DATA_DIR` and `LIDGLOW_HOME` isolate development data.
+The check runners work without XCTest or full Xcode. `LidGlowAppChecks` runs the actual production model with in-memory preferences, disabled hardware, and no runtime services (update checks use a fake network, so no test makes a request); run it in the default debug configuration. Tests cover synthetic events, fake hardware, real filesystem notifications, saved-settings startup, and temporary fake homes. CI never enables physical hardware. Use `--preview` for hardware-disabled app inspection; `LIDGLOW_DATA_DIR` and `LIDGLOW_HOME` isolate development data.
 
 To reproduce the native helper microbenchmark, run `/usr/bin/python3 scripts/benchmark-signal.py .build/release/LidGlowSignal`. This measures only the short-lived helper; it does not measure app memory or battery endurance.
 

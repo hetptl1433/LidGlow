@@ -2,6 +2,9 @@ import AppKit
 import IOKit.ps
 import LidGlowCore
 import SwiftUI
+import os
+
+private let appLog = Logger(subsystem: "local.lidglow.mac", category: "app")
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -85,6 +88,26 @@ final class AppModel: ObservableObject {
   @Published var installationBusy = false
   @Published private(set) var startAtLogin = true
   @Published private(set) var loginItemMessage: String?
+  /// Whether LidGlow checks for updates by itself (about daily). Manual checks always work.
+  @Published var autoCheckUpdates = true {
+    didSet {
+      guard oldValue != autoCheckUpdates else { return }
+      save()
+      scheduleUpdateCheck(after: UpdateSchedule.launchDelay)
+    }
+  }
+  @Published private(set) var updateStatus: UpdateStatus = .idle
+  @Published private(set) var isCheckingForUpdates = false
+  /// The result of the last manual check ("LidGlow is up to date.", "Couldn't check…").
+  @Published private(set) var updateMessage: String?
+  /// Replaced by the app delegate; the real exit that hands the logo back to macOS.
+  var requestQuit: (() -> Void)?
+  /// Replaced in tests so no browser opens.
+  var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+  /// LidGlow is on but lost the logo (for example right after a wake) and is retrying.
+  @Published private(set) var reconnecting = false {
+    didSet { if oldValue != reconnecting { renderIfSwitchChanged() } }
+  }
 
   private let hardware: LogoHardware
   private let previewOnly: Bool
@@ -92,6 +115,12 @@ final class AppModel: ObservableObject {
   private let shouldPersistPreferences: Bool
   private let servicesEnabled: Bool
   private let loginItem: LoginItemManaging?
+  private let updates: UpdateEnvironment?
+  private var updateTimer: Timer?
+  private var updateTask: Task<Void, Never>?
+  private var dismissedUpdateBuild: Int?
+  private(set) var skippedUpdateBuild: Int?
+  private(set) var lastUpdateCheck: Date?
   private var animationTimer: Timer?
   private var frameInterval: Double?
   private var focusTimer: Timer?
@@ -99,6 +128,8 @@ final class AppModel: ObservableObject {
   private var batteryTimer: Timer?
   private var expiryTimer: Timer?
   private var saveTimer: Timer?
+  private var reconnectTimer: Timer?
+  private var reconnectSchedule = ReconnectSchedule()
   private var eventObserver: DirectoryObserver?
   private let helperCancellation = HelperCancellation()
   private var integrationTask: Task<Void, Never>?
@@ -122,6 +153,8 @@ final class AppModel: ObservableObject {
   private var lastAgentIdentity = ""
   private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
   @Published private var controlsWanted = true
+  /// Whether the last render produced light; nil until the first render after loading.
+  private var renderedProducingLight: Bool?
   private var didApplyStartupSettings = false
   private var previewVisible: Bool { !visibleSurfaces.isEmpty }
 
@@ -139,13 +172,20 @@ final class AppModel: ObservableObject {
   }
 
   init(previewOnly: Bool? = nil, settings: SettingsStore? = nil, startServices: Bool = true,
-       loginItem: LoginItemManaging? = nil) {
+       loginItem: LoginItemManaging? = nil, updates: UpdateEnvironment? = nil) {
     let preview = previewOnly ?? CommandLine.arguments.contains("--preview")
     self.previewOnly = preview
     self.settings = settings ?? UserDefaults.standard
     shouldPersistPreferences = settings != nil || !preview
     servicesEnabled = startServices
     self.loginItem = loginItem ?? (startServices && !preview ? SystemLoginItem() : nil)
+    // Preview and headless runs never get an update environment of their own, so they make no
+    // network requests. Tests may inject one with a fake transport. A developer can still try a
+    // manual update in preview mode by pointing LIDGLOW_UPDATE_FEED at a test feed.
+    let previewTestFeed = preview
+      && ProcessInfo.processInfo.environment["LIDGLOW_UPDATE_FEED"]?.isEmpty == false
+    self.updates = updates
+      ?? (startServices && (!preview || previewTestFeed) ? UpdateEnvironment.production() : nil)
     hardware = LogoHardware(
       previewOnly: preview,
       recoveryURL: AppPaths.dataDirectory.appendingPathComponent("hardware-recovery.json"))
@@ -165,6 +205,14 @@ final class AppModel: ObservableObject {
       observeLifecycle()
       updateClocks()
       statusTask = Task { await refreshHookStatus() }
+      if let updates {
+        let configuration = updates.service.configuration
+        Task.detached {
+          UpdateCleanup.run(
+            dataDirectory: configuration.dataDirectory, bundleURL: configuration.bundleURL)
+        }
+        scheduleUpdateCheck(after: UpdateSchedule.launchDelay)
+      }
     }
   }
 
@@ -187,8 +235,12 @@ final class AppModel: ObservableObject {
       !hardware.hasPendingRecovery
     else { return }
     connectHardware()
+    evaluateReconnect(restart: true)
   }
   var isLidGlowEnabled: Bool { controlsWanted && !needsLightingReset }
+  /// LidGlow is producing light: its switch is On and the light is on. While Off, macOS owns the
+  /// logo, so the preview rests dark and no frame timer runs in any mode.
+  var isProducingLight: Bool { enabled && isLidGlowEnabled }
   func setLidGlowEnabled(_ on: Bool) {
     if on {
       if hardwareAvailable { setLogoPower(true) }
@@ -196,6 +248,7 @@ final class AppModel: ObservableObject {
         controlsWanted = true
         enabled = true
         save()
+        evaluateReconnect(restart: true)  // A logo that is present but not ready yet is retried.
       }
     } else { useSystemLighting() }
   }
@@ -243,6 +296,7 @@ final class AppModel: ObservableObject {
     controlsWanted = true
     enabled = on
     if !isControlling { connectHardware() }
+    evaluateReconnect(restart: true)
     runtimeChanged()
     save()
   }
@@ -255,9 +309,25 @@ final class AppModel: ObservableObject {
   var isUsingSystemLighting: Bool {
     !isControlling && !hardware.isSuspended && !hardware.isRestoring && !hardware.hasPendingRecovery
   }
-  var needsLightingReset: Bool { hardware.hasPendingRecovery }
+  /// A record left by this run is repaired automatically while reconnecting; one found at launch
+  /// (crash or forced exit) waits for the user's Reset.
+  var needsLightingReset: Bool { hardware.hasPendingRecovery && !reconnecting }
+  /// The switch is On but LidGlow is not driving the logo. macOS lighting shows meanwhile.
+  var lightingInterrupted: Bool {
+    controlsWanted && logoExpected && !previewOnly && !isControlling
+      && !hardware.isSuspended && !hardware.isRestoring && !needsLightingReset
+  }
+  /// The logo is usable, or present but not exposed yet; each connect attempt checks it again.
+  private var logoExpected: Bool { hardwareAvailable || hardware.logoPresent }
+  /// Explicit retry from the UI after automatic reconnecting gave up.
+  func retryLighting() {
+    cancelReconnect()
+    connectHardware()
+    evaluateReconnect(restart: true)
+  }
 
   func connectHardware() {
+    guard !stopped else { return }  // Never take the logo once quitting has begun.
     lightingNotice = nil
     do {
       try hardware.connect()
@@ -267,6 +337,10 @@ final class AppModel: ObservableObject {
       hardwareStatus = error.localizedDescription
       lightingNotice = error.localizedDescription
       isControlling = false
+    }
+    if !hardwareAvailable && hardware.isAvailable {
+      hardwareAvailable = true
+      appLog.notice("Logo hardware became available after launch")
     }
     refreshHardware()
     runtimeChanged()
@@ -292,8 +366,64 @@ final class AppModel: ObservableObject {
       && suspensionReasons.isEmpty
     {
       isControlling = false
+      appLog.notice("Logo control ended: \(self.hardware.status, privacy: .public)")
     }
+    renderIfSwitchChanged()
     updateClocks()
+    evaluateReconnect(restart: false)
+  }
+
+  /// Keeps the user's On choice: after a wake, unlock or transient failure, take the logo back
+  /// on a growing schedule instead of silently staying off. No timer exists unless needed.
+  private func evaluateReconnect(restart: Bool) {
+    guard servicesEnabled, !previewOnly, !loading, !stopped else { return }
+    let action = currentReconnectAction
+    guard action != .none else {
+      if isControlling || !controlsWanted || !logoExpected { cancelReconnect() }
+      return
+    }
+    if restart { reconnectSchedule.restart() }
+    guard reconnectTimer == nil else { return }
+    guard let delay = reconnectSchedule.next() else {
+      if reconnecting {
+        reconnecting = false
+        appLog.notice("Reconnect attempts exhausted: \(self.hardware.status, privacy: .public)")
+      }
+      return
+    }
+    if !reconnecting { reconnecting = true }
+    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated { self?.reconnectFired() }
+    }
+    timer.tolerance = delay * 0.1
+    reconnectTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+  private var currentReconnectAction: RuntimePolicy.ReconnectAction {
+    RuntimePolicy.reconnectAction(
+      wanted: controlsWanted, hardwareAvailable: logoExpected, controlling: isControlling,
+      systemSuspended: !suspensionReasons.isEmpty,
+      hardwareBusy: hardware.isRestoring || hardware.isSuspended,
+      pendingRecovery: hardware.hasPendingRecovery,
+      recoveryFromEarlierSession: hardware.recoveryFromEarlierSession)
+  }
+  private func reconnectFired() {
+    reconnectTimer = nil
+    let action = currentReconnectAction
+    appLog.notice(
+      "Reconnect attempt \(self.reconnectSchedule.attempts, privacy: .public): \(String(describing: action), privacy: .public)"
+    )
+    switch action {
+    case .none: refreshHardware()
+    case .restoreFirst: releaseHardware()  // Return to Mac lighting first; reconnect follows.
+    case .connect: connectHardware()
+    }
+  }
+  private func cancelReconnect() {
+    reconnectTimer?.invalidate()
+    reconnectTimer = nil
+    reconnectSchedule.restart()
+    if reconnecting { reconnecting = false }
   }
 
   func demoAgent(_ source: String, state: AgentState) {
@@ -387,6 +517,168 @@ final class AppModel: ObservableObject {
       "Copied a local completion signal command. Select Agent signal to display it; use working, attention, complete, error, or idle."
   }
 
+  // MARK: Updates
+
+  var canCheckForUpdates: Bool { updates != nil && !stopped }
+  /// A check or install is in flight; further requests are ignored.
+  private var updateBusy: Bool { isCheckingForUpdates || updateStatus.isWorking }
+  var updateCheckScheduled: Bool { updateTimer != nil }
+
+  /// One one-shot timer at most; none while automatic checks are off or in preview/headless runs.
+  private func scheduleUpdateCheck(after delay: TimeInterval) {
+    updateTimer?.invalidate()
+    updateTimer = nil
+    guard servicesEnabled, !previewOnly, !loading, !stopped, updates != nil, autoCheckUpdates
+    else { return }
+    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.updateTimer = nil
+        self?.checkForUpdates(manual: false)
+      }
+    }
+    timer.tolerance = min(delay * 0.1, 3600)
+    updateTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  /// Automatic checks (`manual: false`) are silent; manual ones report their result.
+  func checkForUpdates(manual: Bool = true) {
+    guard let updates, !stopped, !updateBusy else { return }
+    isCheckingForUpdates = true
+    if manual { updateMessage = nil }
+    let skipped = skippedUpdateBuild
+    updateTask = Task { [weak self] in
+      let result: Result<UpdateCheckOutcome, Error>
+      do {
+        result = .success(
+          try await updates.service.check(skippedBuild: skipped, honorSkip: !manual))
+      } catch { result = .failure(error) }
+      guard let self, !self.stopped, !Task.isCancelled else { return }
+      self.finishCheck(result, manual: manual)
+    }
+  }
+
+  private func finishCheck(_ result: Result<UpdateCheckOutcome, Error>, manual: Bool) {
+    isCheckingForUpdates = false
+    lastUpdateCheck = Date()
+    if shouldPersistPreferences {
+      settings.set(lastUpdateCheck?.timeIntervalSince1970, forKey: "lastUpdateCheck")
+    }
+    switch result {
+    case .failure(let error):
+      appLog.notice("Update check failed: \(updateFailureText(error), privacy: .public)")
+      if manual { updateMessage = "Couldn't check for updates: \(updateFailureText(error))" }
+    case .success(let outcome):
+      switch outcome {
+      case .upToDate:
+        if !updateStatus.isWorking { updateStatus = .idle }
+        if manual { updateMessage = "LidGlow is up to date." }
+      case .available(let manifest):
+        if !updateStatus.isWorking && (manual || dismissedUpdateBuild != manifest.build) {
+          updateStatus = .available(manifest)
+        }
+        if manual { updateMessage = "LidGlow \(manifest.version) is available." }
+      case .skipped:
+        break
+      case .needsNewerSystem(let manifest):
+        if manual {
+          updateMessage =
+            "LidGlow \(manifest.version) needs macOS \(manifest.minimumSystemVersion) or later."
+        }
+      }
+    }
+    scheduleUpdateCheck(after: UpdateSchedule.interval)
+  }
+
+  /// Hides the banner until the next launch or manual check.
+  func postponeUpdate() {
+    guard !updateStatus.isWorking, let manifest = updateStatus.manifest else { return }
+    dismissedUpdateBuild = manifest.build
+    updateStatus = .idle
+  }
+
+  func skipUpdate() {
+    guard !updateStatus.isWorking, let manifest = updateStatus.manifest else { return }
+    skippedUpdateBuild = manifest.build
+    if shouldPersistPreferences { settings.set(manifest.build, forKey: "skippedUpdateBuild") }
+    updateStatus = .idle
+  }
+
+  func openDownloadPage() { openURL(FeedbackLinks.downloadPageURL) }
+
+  /// Downloads, verifies and stages the update, hands over to the installer script, then takes
+  /// the normal full-quit path (which returns the logo to macOS) so the script can swap bundles.
+  func installUpdate() {
+    guard let updates, !stopped, !updateBusy else { return }
+    let manifest: UpdateManifest
+    switch updateStatus {
+    case .available(let value), .failed(let value, _): manifest = value
+    default: return
+    }
+    if let blocker = updates.service.installBlocker() {
+      updateStatus = .manualInstall(manifest, blocker)
+      return
+    }
+    updateStatus = .downloading(manifest, 0)
+    updateTask = Task { [weak self] in
+      guard let model = self else { return }
+      do {
+        let staged = try await updates.service.prepare(manifest) { phase in
+          Task { @MainActor in model.applyUpdatePhase(phase, manifest) }
+        }
+        guard !model.stopped, !Task.isCancelled else {
+          try? FileManager.default.removeItem(at: staged.stagedBundle)
+          return
+        }
+        model.updateStatus = .installing(manifest)
+        do {
+          try updates.launchInstaller(staged)
+        } catch {
+          try? FileManager.default.removeItem(at: staged.stagedBundle)
+          throw error
+        }
+        guard let quit = model.requestQuit else {
+          model.updateStatus = .failed(
+            manifest, "LidGlow couldn't restart itself. Quit and reopen it to finish updating.")
+          return
+        }
+        quit()
+      } catch {
+        guard !model.stopped, !Task.isCancelled else { return }
+        appLog.notice("Update failed: \(updateFailureText(error), privacy: .public)")
+        if case .cannotInstallHere(let reason) = error as? UpdateError {
+          model.updateStatus = .manualInstall(manifest, reason)
+        } else {
+          model.updateStatus = .failed(
+            manifest, "Couldn't install the update: \(updateFailureText(error))")
+        }
+      }
+    }
+  }
+
+  private func applyUpdatePhase(_ phase: UpdatePhase, _ manifest: UpdateManifest) {
+    guard updateStatus.isWorking else { return }
+    switch (phase, updateStatus) {
+    case (.downloading(let value), .downloading):
+      updateStatus = .downloading(manifest, value)
+    case (.verifying, .downloading), (.verifying, .verifying): updateStatus = .verifying(manifest)
+    case (.preparing, .downloading), (.preparing, .verifying), (.preparing, .preparing):
+      updateStatus = .preparing(manifest)
+    default: break
+    }
+  }
+
+  // MARK: Feedback
+
+  /// Opens a prefilled page in the browser. Nothing is sent by LidGlow itself.
+  func openFeedback(_ kind: FeedbackKind) {
+    switch kind {
+    case .problem: openURL(FeedbackLinks.problemReport(FeedbackDetails.current()))
+    case .idea: openURL(FeedbackLinks.idea(FeedbackDetails.current()))
+    case .contact: openURL(FeedbackLinks.contactURL)
+    }
+  }
+
   func handleURL(_ url: URL) {
     guard url.scheme?.lowercased() == "lidglow", url.absoluteString.count <= 4096 else { return }
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -417,7 +709,11 @@ final class AppModel: ObservableObject {
     helperCancellation.cancel()
     integrationTask?.cancel()
     statusTask?.cancel()
-    [animationTimer, focusTimer, batteryTimer, expiryTimer, saveTimer].forEach { $0?.invalidate() }
+    [animationTimer, focusTimer, batteryTimer, expiryTimer, saveTimer, reconnectTimer, updateTimer]
+      .forEach { $0?.invalidate() }
+    reconnectTimer = nil
+    updateTimer = nil
+    updateTask?.cancel()
     eventObserver?.stop()
     hardware.restore()
     persistSettings()
@@ -449,15 +745,17 @@ final class AppModel: ObservableObject {
     input.isCharging = isCharging
     input.morse = morseSteps
     input.custom = customSteps
+    let producing = isProducingLight
+    renderedProducingLight = producing
     let level: Double
     if mode == .agents {
       let signal = agentRenderer.render(
         sessions: renderSessions, now: now, elapsed: input.elapsed,
         brightness: input.brightness, minimum: minimum, speed: speed)
-      level = enabled ? signal.level : 0
+      level = producing ? signal.level : 0
       if previewVisible && agentCaption != signal.caption { agentCaption = signal.caption }
     } else {
-      level = enabled ? EffectEngine.value(input) : 0
+      level = producing ? EffectEngine.value(input) : 0
     }
     if previewVisible && abs(preview.level - level) >= 0.001 { preview.level = level }
     if isControlling && suspensionReasons.isEmpty {
@@ -466,15 +764,28 @@ final class AppModel: ObservableObject {
     }
   }
 
-  private func updateClocks() {
-    guard servicesEnabled, !loading, !stopped else { return }
-    let interval = RuntimePolicy.frameInterval(
-      mode: mode, enabled: enabled, connected: isControlling,
+  /// The animation cadence the current state needs, or nil when nothing moves: Off, Steady, static
+  /// agent rules, suspended, and hidden-while-disconnected states schedule no frames.
+  var desiredFrameInterval: Double? {
+    RuntimePolicy.frameInterval(
+      mode: mode, enabled: isProducingLight, connected: isControlling,
       visible: previewVisible, suspended: !suspensionReasons.isEmpty, agent: aggregateAgentState,
       charging: isCharging,
       focusFinished: focus.completedAt.map { Date().timeIntervalSince($0) < 8 } ?? false,
       lowPower: lowPower,
       agentAnimated: agentAnimated, brightness: brightness)
+  }
+  /// The switch's effective state can flip outside a settings change (a failed release that needs
+  /// Reset, reconnecting giving up). Re-render then, so the preview never keeps animating while Off.
+  private func renderIfSwitchChanged() {
+    guard renderedProducingLight != isProducingLight else { return }
+    render()
+    updateClocks()
+  }
+
+  private func updateClocks() {
+    guard servicesEnabled, !loading, !stopped else { return }
+    let interval = desiredFrameInterval
     if interval != frameInterval {
       animationTimer?.invalidate()
       animationTimer = nil
@@ -681,7 +992,17 @@ final class AppModel: ObservableObject {
     observers.append(NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.refreshLoginItem() }
+      MainActor.assumeIsolated {
+        self?.refreshLoginItem()
+        self?.evaluateReconnect(restart: true)
+      }
+    })
+    // Opening the lid while an external display is attached adds the built-in display without a
+    // wake notification; that is when its logo becomes reachable.
+    observers.append(NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.evaluateReconnect(restart: true) }
     })
     for (name, reason, suspended) in [
       (NSWorkspace.screensDidSleepNotification, "display", true),
@@ -716,13 +1037,16 @@ final class AppModel: ObservableObject {
       })
   }
   private func setSuspended(_ suspended: Bool, reason: String) {
+    appLog.notice(
+      "\(suspended ? "Suspend" : "Resume", privacy: .public) (\(reason, privacy: .public)); controlling \(self.isControlling, privacy: .public)"
+    )
     if suspended {
       suspensionReasons.insert(reason)
       hardware.suspend()
     } else {
       suspensionReasons.remove(reason)
       if suspensionReasons.isEmpty {
-        if isControlling { hardware.resume() }
+        if isControlling || hardware.isSuspended { hardware.resume() }
         advanceFocus()
         pollEvents()
         readBattery()
@@ -730,6 +1054,8 @@ final class AppModel: ObservableObject {
     }
     refreshHardware()
     runtimeChanged()
+    // A wake or unlock is a fresh chance to take the logo back, even after earlier attempts gave up.
+    if !suspended && suspensionReasons.isEmpty { evaluateReconnect(restart: true) }
   }
 
   private func refreshHookStatus() async {
@@ -742,10 +1068,15 @@ final class AppModel: ObservableObject {
     let codex = await runHelper(["status", "--agent", "codex"])
     guard !stopped, !Task.isCancelled, generation == statusGeneration else { return }
     codexInstalled = codex.installed
+    // A status check that could not run must not silently read as "not installed".
+    if integrationMessage == nil, let failed = [claude, codex].first(where: \.failed) {
+      integrationMessage = "Couldn't check agent setup: \(failed.message)"
+    }
   }
   private struct HelperResult: Sendable {
     var installed: Bool
     var message: String
+    var failed = true
   }
   private func runHelper(_ arguments: [String]) async -> HelperResult {
     guard let helper = AppPaths.helper else {
@@ -769,7 +1100,8 @@ final class AppModel: ObservableObject {
         executable: python, arguments: [helper.path] + arguments,
         timeout: 10, maxOutputBytes: 65536, cancelled: { cancellation.isCancelled })
       if result.cancelled {
-        return HelperResult(installed: false, message: "Integration operation cancelled.")
+        return HelperResult(
+          installed: false, message: "Integration operation cancelled.", failed: false)
       }
       if result.timedOut {
         return HelperResult(
@@ -780,7 +1112,8 @@ final class AppModel: ObservableObject {
       if let value = try? JSONSerialization.jsonObject(with: result.output) as? [String: Any] {
         return HelperResult(
           installed: value["installed"] as? Bool ?? false,
-          message: value["message"] as? String ?? "Integration updated.")
+          message: value["message"] as? String ?? "Integration updated.",
+          failed: result.status != 0 || value["ok"] as? Bool == false)
       }
       return HelperResult(installed: false, message: "Integration did not return a valid response.")
     }.value
@@ -810,6 +1143,7 @@ final class AppModel: ObservableObject {
       "enabled": enabled, "morseText": morseText, "customPattern": customPattern,
       "focusMinutes": focusMinutes, "dimOnLowPower": dimOnLowPower,
       "controlsWanted": controlsWanted, "lidGlowEnabled": controlsWanted,
+      "autoCheckUpdates": autoCheckUpdates,
       "breathingSpeedDefaultV2": true,
     ] as [String: Any] { defaults.set(value, forKey: key) }
     if let data = try? JSONEncoder().encode(agentPreferences) {
@@ -838,6 +1172,17 @@ final class AppModel: ObservableObject {
     if let text = defaults.string(forKey: "morseText") { morseText = String(text.prefix(160)) }
     if let text = defaults.string(forKey: "customPattern") {
       customPattern = String(text.prefix(2048))
+    }
+    if defaults.object(forKey: "autoCheckUpdates") != nil {
+      autoCheckUpdates = defaults.bool(forKey: "autoCheckUpdates")
+    }
+    if defaults.object(forKey: "skippedUpdateBuild") != nil {
+      let value = defaults.double(forKey: "skippedUpdateBuild")
+      if value.isFinite, value >= 1, value < 1e9 { skippedUpdateBuild = Int(value) }
+    }
+    if defaults.object(forKey: "lastUpdateCheck") != nil {
+      let value = defaults.double(forKey: "lastUpdateCheck")
+      if value.isFinite, value > 0 { lastUpdateCheck = Date(timeIntervalSince1970: value) }
     }
     if defaults.object(forKey: "dimOnLowPower") != nil {
       dimOnLowPower = defaults.bool(forKey: "dimOnLowPower")

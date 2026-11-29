@@ -21,6 +21,39 @@ public enum RuntimePolicy {
   }
 }
 
+extension RuntimePolicy {
+  public enum ReconnectAction: Equatable { case none, connect, restoreFirst }
+
+  /// What to do while the user has LidGlow on but it is not driving the logo: after a wake that
+  /// was not ready yet, or a transient keyboard/readback failure that stopped control. A record
+  /// found at launch (crash or forced exit) still waits for the user's explicit Reset.
+  public static func reconnectAction(
+    wanted: Bool, hardwareAvailable: Bool, controlling: Bool, systemSuspended: Bool,
+    hardwareBusy: Bool, pendingRecovery: Bool, recoveryFromEarlierSession: Bool
+  ) -> ReconnectAction {
+    guard wanted, hardwareAvailable, !controlling, !systemSuspended, !hardwareBusy else {
+      return .none
+    }
+    if pendingRecovery { return recoveryFromEarlierSession ? .none : .restoreFirst }
+    return .connect
+  }
+}
+
+/// Growing delays between reconnect attempts, so an unavailable logo is not hammered and an idle
+/// Mac does no work. A new wake, unlock, app activation or user action restarts the schedule.
+public struct ReconnectSchedule: Equatable {
+  public static let delays: [Double] = [0.5, 1, 2, 4, 8, 15, 30]
+  public private(set) var attempts = 0
+  public init() {}
+  public var isExhausted: Bool { attempts >= Self.delays.count }
+  public mutating func restart() { attempts = 0 }
+  public mutating func next() -> Double? {
+    guard !isExhausted else { return nil }
+    defer { attempts += 1 }
+    return Self.delays[attempts]
+  }
+}
+
 public struct FocusClock {
   public private(set) var duration: TimeInterval = 1500
   public private(set) var pausedRemaining: TimeInterval = 1500
