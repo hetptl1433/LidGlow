@@ -1,6 +1,10 @@
 # LidGlow
 
-A native macOS menu bar app that turns the illuminated Apple logo into a customizable light and a status signal for Claude Code and Codex. MIT licensed.
+Your MacBook Pro's glowing Apple logo, as a status light. LidGlow is a native macOS menu bar app that lights the logo with effects you choose and shows when Claude Code or Codex is working, done, or needs you. MIT licensed.
+
+**Latest: 0.2.0 (alpha)** · macOS 15+ on Apple silicon · [Download](https://folio-pearl-delta.vercel.app/apps/lidglow)
+
+![The LidGlow window with Steady selected: a live preview of the glowing logo, a brightness slider and brightness presets](docs/screenshot.jpg)
 
 **Experimental alpha.** Logo control uses private CoreBrightness interfaces on MacBook Pro with PROLED XDR Display. macOS updates can change those interfaces. LidGlow starts On by default; switch it Off to return control to macOS.
 
@@ -13,27 +17,25 @@ A native macOS menu bar app that turns the illuminated Apple logo into a customi
 - A battery indicator, with a gentle charging rhythm.
 - Repeating Morse messages and custom patterns such as `100:0.3, 0:0.2, 50:1`.
 - Low Power Mode dimming, local automation commands, and URL actions for Shortcuts.
+- Signed over-the-air updates, and a **Send Feedback…** window that opens a prefilled GitHub issue.
 
 The logo is one fixed white light. Software cannot add RGB colors or pixel imagery. Brightness is relative to macOS's automatic ambient/display-dependent output, and physical fades can lag the preview. [Hardware sources](SOURCES.md)
 
-## Build and open
+## Download
 
-Use macOS with Xcode Command Line Tools and Swift 5.9 or newer. There are no third-party package dependencies.
+1. Download the DMG (1.8 MB) from **[folio-pearl-delta.vercel.app/apps/lidglow](https://folio-pearl-delta.vercel.app/apps/lidglow)**.
+2. Open it and drag **LidGlow** into **Applications**.
+3. Open LidGlow from Applications. This build is not notarized yet, so the first time macOS says it can't verify the app: click **Done**, go to **System Settings → Privacy & Security**, scroll down, click **Open Anyway** next to LidGlow and confirm. You only do this once.
 
-```sh
-git clone https://github.com/hetptl1433/LidGlow.git
-cd LidGlow
-./scripts/build.sh "$PWD/dist"
-open dist/LidGlow.app
-```
+It needs macOS 15 or later on Apple silicon. The logo light needs a MacBook Pro with PROLED XDR Display; other Macs show a preview. LidGlow lives in the menu bar and keeps itself up to date from then on.
 
-The build script creates an ad-hoc signed development app, including its native signal helper and license notices. It does not notarize a public release. Use a toolchain with the macOS 15+ SDK; actual hardware access requires a compatible PROLED Mac and supported private interfaces. See [QA.md](QA.md) for the specific tested environment and remaining checks.
+## Using LidGlow
 
-The top **LidGlow** switch is the main control: **On** plays your chosen effect; **Off** returns to Mac automatic lighting. It starts On without a setup sheet. Breathing starts at **1.5×** speed, and the Everyday preset uses the same speed. An old default breathing speed of 1× migrates once to 1.5×; customized speeds are retained. LidGlow keeps running in the menu bar when you close its window or press Command-Q (or quit it from the Dock); it leaves the Dock until a window is open again, and clicking its menu bar icon reopens it. **Quit LidGlow** in the menu bar popover (or Option-Command-Q) exits for real, restores Mac lighting and verifies the result with a bounded grace period; logging out, restarting or shutting down does the same. Command-Shift-L toggles LidGlow.
+The top **LidGlow** switch is the main control: **On** plays your chosen effect; **Off** returns to Mac automatic lighting and stops every animation. It starts On without a setup sheet, and later Off choices are remembered. Breathing starts at **1.5×** speed, as does the Everyday preset. Command-Shift-L toggles LidGlow while it is the active app.
 
-Version 0.1.1 adopts the simpler switch with an initial On setting. Later explicit Off choices are remembered. A pending recovery record blocks automatic acquisition and offers **Reset lighting** instead. Preview mode never controls hardware.
+LidGlow keeps running in the menu bar when you close its window or press Command-Q (or quit it from the Dock); it leaves the Dock until a window is open again, and clicking its menu bar icon reopens it. **Quit LidGlow** in the menu bar popover (or Option-Command-Q) exits for real, restores Mac lighting and verifies the result; logging out, restarting, shutting down or quitting from Terminal does the same.
 
-Version 0.1.2 fixes LidGlow sometimes staying off after you close and reopen the lid. macOS reports the display wake slightly before the logo is ready, and LidGlow used to give up in that moment. It now waits for the logo and, if anything interrupts control, reconnects on its own while the switch is On. The window shows **Reconnecting…** meanwhile, and **Try again** if the logo stays unavailable. While the lid is closed, macOS powers the logo off, so no effect can show until you open it. A recovery record left during the same run is repaired automatically; one found at launch after a crash still waits for **Reset lighting**. If the logo was not ready when LidGlow started (for example, the lid was closed on an external display), LidGlow finds it when you open the lid. Turning LidGlow **Off** stops every animation, including the menu bar preview, which rests dark while macOS manages the logo. Quitting from Terminal (`kill`, `killall`, Control-C) hands the logo back like **Quit LidGlow**; Force Quit cannot, so the next launch offers **Reset lighting**. Lighting and sleep/wake decisions are logged: `/usr/bin/log show --last 1h --predicate 'subsystem == "local.lidglow.mac"'` (the full path matters in zsh, which has its own `log` command).
+While the lid is closed, macOS powers the logo off. When you open it, LidGlow waits for the logo and reconnects on its own, showing **Reconnecting…** meanwhile and **Try again** if the logo stays unavailable. After a crash or Force Quit, the next launch offers **Reset lighting** to hand the logo back to macOS.
 
 **Start at login** is enabled on the first normal launch using Apple's Service Management API. Turn it off in the footer or macOS Login Items. macOS can require approval; the app shows that requirement and a link to Login Items. Subsequent launches respect system-level opt-outs. No login item is registered by preview mode or automated tests. **About LidGlow**, available in the sidebar footer and app menu, credits **Het Patel**.
 
@@ -97,6 +99,21 @@ LidGlow saves the previous logo mode before the first mutation, restores normal 
 
 A crash or Force Quit cannot restore hardware synchronously. A small private recovery record remains; **Reset lighting** attempts restoration, and a pending record prevents automatic acquisition on launch. There is no privileged daemon, administrator shell command, clamshell override, or change to screen brightness settings. Keyboard preservation and sleep/wake behavior have deterministic fake-daemon coverage; physical validation limits are listed in QA.
 
+Lighting and sleep/wake decisions are logged: `/usr/bin/log show --last 1h --predicate 'subsystem == "local.lidglow.mac"'` (the full path matters in zsh, which has its own `log` command).
+
+## Build from source
+
+Use macOS with Xcode Command Line Tools and Swift 5.9 or newer. There are no third-party package dependencies.
+
+```sh
+git clone https://github.com/hetptl1433/LidGlow.git
+cd LidGlow
+./scripts/build.sh "$PWD/dist"
+open dist/LidGlow.app
+```
+
+The build script creates an ad-hoc signed development app, including its native signal helper and license notices. It does not notarize a public release. Use a toolchain with the macOS 15+ SDK; actual hardware access requires a compatible PROLED Mac and supported private interfaces. See [QA.md](QA.md) for the specific tested environment and remaining checks.
+
 ## Check the source
 
 ```sh
@@ -114,3 +131,9 @@ The check runners work without XCTest or full Xcode. `LidGlowAppChecks` runs the
 To reproduce the native helper microbenchmark, run `/usr/bin/python3 scripts/benchmark-signal.py .build/release/LidGlowSignal`. This measures only the short-lived helper; it does not measure app memory or battery endurance.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Portions of the hardware bridge derive from MIT-licensed LogoLight; its notices are retained.
+
+## History
+
+- **0.2.0:** LidGlow updates itself. It checks once a day (or on demand with **Check for Updates…**) and installs a signed update with one click; **Later** and **Skip This Version** are always available. **Send Feedback…** opens a prefilled GitHub issue or the contact page. Includes the 0.1.2 fixes.
+- **0.1.2:** Fixes LidGlow sometimes staying off after you close and reopen the lid. macOS reports the display wake slightly before the logo is ready, and LidGlow used to give up in that moment; it now waits and reconnects on its own while the switch is On. A recovery record left during the same run is repaired automatically; one found at launch after a crash still waits for **Reset lighting**. If the logo was not ready when LidGlow started (for example, the lid was closed on an external display), LidGlow finds it when you open the lid. Turning LidGlow **Off** stops every animation, including the menu bar preview. Quitting from Terminal (`kill`, `killall`, Control-C) hands the logo back like **Quit LidGlow**.
+- **0.1.1:** A simpler On/Off switch that starts On, with later Off choices remembered. A pending recovery record blocks automatic acquisition and offers **Reset lighting** instead. Preview mode never controls hardware. An old default breathing speed of 1× migrates once to 1.5×; customized speeds are kept.
